@@ -3,16 +3,9 @@
 #requires -Modules @{ModuleName = "PSScriptAnalyzer"; ModuleVersion = "1.23.0"}
 #requires -Modules @{ModuleName = "InjectionHunter"; ModuleVersion = "1.0.0"}
 
-$myDefaultDirectory = Get-Location
-
-Set-Location -Path $myDefaultDirectory
-Set-Location -Path ..
-
 $module = 'PSTcpIp'
-
-$moduleDirectory = Get-Item -Path $myDefaultDirectory | Select-Object -ExpandProperty FullName
-
-Clear-Host
+$moduleDirectory = Join-Path (Split-Path $PSScriptRoot -Parent) 'PSTcpIp'
+$modulePath = Join-Path $moduleDirectory "$module.psm1"
 
 Describe "$module Module Structure and Validation Tests" -Tag Unit -WarningAction SilentlyContinue {
     Context "$module" {
@@ -69,8 +62,8 @@ Describe "Testing module and cmdlets" -Tag Unit -WarningAction SilentlyContinue 
 
         foreach ($rule in $scriptAnalyzerRules) {
             It "should pass $rule" {
-                If ($analysis.RuleName -contains $rule) {
-                    $analysis | Where-Object RuleName -eq $rule -OutVariable failures
+                if ($analysis.RuleName -contains $rule.RuleName) {
+                    $analysis | Where-Object RuleName -eq $rule.RuleName -OutVariable failures
                     $failures.Count | Should -Be 0
                 }
             }
@@ -82,13 +75,8 @@ Describe "Testing module and cmdlets" -Tag Unit -WarningAction SilentlyContinue 
 
         $analysis = Invoke-ScriptAnalyzer -Path $modulePath -CustomRulePath $injectionHunterModulePath
 
-        foreach ($rule in $scriptAnalyzerRules) {
-            It "should pass $rule" {
-                If ($analysis.RuleName -contains $rule) {
-                    $analysis | Where-Object RuleName -eq $rule -OutVariable failures
-                    $failures.Count | Should -Be 0
-                }
-            }
+        It "has no InjectionHunter findings" {
+            @($analysis).Count | Should -Be 0
         }
     }
 

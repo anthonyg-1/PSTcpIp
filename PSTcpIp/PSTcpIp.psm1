@@ -614,6 +614,8 @@ function Test-TlsVersion {
                     return $true
                 }
                 $sslStream = [System.Net.Security.SslStream]::new($networkStream, $false, $certCallback)
+                $sslStream.ReadTimeout = $ReadTimeout
+                $sslStream.WriteTimeout = $ReadTimeout
 
                 # Try to authenticate with the specific protocol:
                 $sslStream.AuthenticateAsClient($HostName, $null, $Protocol, $false)
@@ -766,7 +768,7 @@ function Resolve-DNSHostName {
                 $ipAddress = $([System.Net.Dns]::GetHostEntry($DNSHostName)[0] | Select-Object -ExpandProperty AddressList | Select-Object -ExpandProperty IPAddressToString -First 1 )
             }
             catch {
-                $webExMessage = "Unable to resolve {0} to an IP address." -f $HostName
+                $webExMessage = "Unable to resolve {0} to an IP address." -f $DNSHostName
                 $WebException = [System.Net.WebException]::new($webExMessage)
                 throw $WebException
             }
@@ -826,7 +828,7 @@ function Test-IPAddress {
     [Alias('tip')]
     param
     (
-        [Parameter(Mandatory = $true, Position = 0)][Alias('is')][String]$InputString
+        [Parameter(Mandatory = $true, ValueFromPipeline = $true, Position = 0)][Alias('is')][String]$InputString
     )
     PROCESS {
         [bool]$isIpAddress = $false
@@ -1154,7 +1156,7 @@ function Test-TcpConnection {
                         return $connectionSucceeded
                     }
                     else {
-                        if (($PSBoundParameters.ContainsKey("ShowConnectedOnly"))) {
+                        if (($ShowConnectedOnly)) {
                             return ($connectionStatusObject | Where-Object -Property Connected)
                         }
                         else {
@@ -1449,7 +1451,7 @@ function Get-HttpResponseHeader {
             $WebException = New-Object -TypeName WebException -ArgumentList $webExceptionMessage
         }
 
-        [bool]$isValidUri = Test-Uri -InputString $targetUri
+        [bool]$isValidUri = (Test-Uri -InputString $targetUri -UriKind Absolute) -and ($targetUri.Scheme -in @('http', 'https'))
 
         if (-not($isValidUri)) {
             $ArgumentException = [ArgumentException]::new("Invalid data passed to Uri parameter.")
@@ -1473,10 +1475,7 @@ function Get-HttpResponseHeader {
                     }
 
                     if ($PSBoundParameters.ContainsKey("Headers")) {
-                        if ($iwrParams.ContainsKey("Headers")) {
-                            $iwrParams.Remove("Headers")
-                            $iwrParams.Add("Headers", $Headers)
-                        }
+                        $iwrParams["Headers"] = $Headers
                     }
 
                     $httpResponse = Invoke-WebRequest @iwrParams
@@ -1493,7 +1492,7 @@ function Get-HttpResponseHeader {
                     [System.Collections.Hashtable]$responseHeaderTable = $responseHeaders
 
                     [string]$ipAddress = ""
-                    if ($PSBoundParameters.ContainsKey("IncludeTargetInformation")) {
+                    if ($IncludeTargetInformation) {
                         $ipAddress = $tcpConnectionTestResults | Select-Object -ExpandProperty IPAddress
 
                         $hostName = $targetUri.DnsSafeHost
@@ -1517,7 +1516,7 @@ function Get-HttpResponseHeader {
                         }
                     }
 
-                    if ($PSBoundParameters.ContainsKey("IncludeHttpStatusCode")) {
+                    if ($IncludeHttpStatusCode) {
                         $httpStatusCode = $httpResponse.StatusCode
                         $responseHeaderTable.Add("StatusCode", $httpStatusCode)
                     }
@@ -1530,7 +1529,7 @@ function Get-HttpResponseHeader {
                     $sortedHeaders | ForEach-Object { $headersToReturn.Add($_.Key, $_.Value) }
 
                     # Return collection of headers with header name as key:
-                    if ($PSBoundParameters.ContainsKey("AsHashtable")) {
+                    if ($AsHashtable) {
                         [System.Collections.Hashtable]$headerCollection = $headersToReturn
                         return $headerCollection
                     }
@@ -1844,7 +1843,7 @@ function Get-TlsInformation {
 
         $certSubjectMatchesHostName = $sslCert.MatchesHostname($targetHost, $true, $true)
 
-        if ($PSBoundParameters.ContainsKey("EnableRevocationCheck")) {
+        if ($EnableRevocationCheck) {
             $tlsInfo.CertificateIsTrusted = $sslCert.Verify()
         }
         else {
@@ -2306,7 +2305,7 @@ function Invoke-WebCrawl {
 
         # Determines if the website content will be returned in the output for all crawled sites:
         [bool]$addContentToOutput = $false
-        if ($PSBoundParameters.ContainsKey("IncludeContent")) {
+        if ($IncludeContent) {
             $addContentToOutput = $true
         }
 
@@ -2414,7 +2413,7 @@ function Invoke-WebCrawl {
                     ResponseHeaders            = $responseHeaders
                     Cookies                    = $cookies
                     UriType                    = $OriginalUriType
-                    ResponseTimeInMilliseconds = $executionTime.Milliseconds
+                    ResponseTimeInMilliseconds = $executionTime.TotalMilliseconds
                 }
 
                 if ($addContentToOutput) {
@@ -2510,7 +2509,7 @@ function Invoke-WebCrawl {
                 $gwlsParamsOuter.Add("Headers", $Headers)
             }
 
-            if ($PSBoundParameters.ContainsKey("IncludeContent")) {
+            if ($IncludeContent) {
                 $gwlsParamsOuter.Add("IncludeContent", $true)
             }
 
@@ -2618,10 +2617,10 @@ function Get-Whois {
                     $resultsTable.Add($key, $value)
                 }
                 else {
-                    $priorValues = @($resultsTable.$key)
+                    $priorValues = @($resultsTable[$key])
                     $currentValue = $value
                     $valueArray = $priorValues += $currentValue
-                    $resultsTable.$key = $valueArray
+                    $resultsTable[$key] = $valueArray
                 }
             }
 

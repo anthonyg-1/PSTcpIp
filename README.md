@@ -169,7 +169,13 @@ Get-HttpResponseHeader -Uri "https://mysite.com/" -AsHashtable
 
 # Retrieves the HTTP response headers from the specified web endpoint with a hostname of example.com and returns target information such as HostName, IPAddress, Port, etc.
 Get-HttpResponseHeader -HostName "example.com" -IncludeTargetInformation
+
+# Connects to a specific IP while selecting a named HTTP virtual host, then displays selected headers:
+Get-HttpResponseHeader -Uri 'http://192.0.2.10/' -Headers @{ Host = 'site.example' } -IncludeHttpStatusCode |
+    Select-Object StatusCode, Server, 'X-Powered-By', 'X-AspNet-Version'
 ```
+
+For HTTPS, use the hostname URI so TLS SNI selects the intended site. A custom HTTP `Host` header alone does not change TLS SNI.
 
 ### Get IP address information
 ```powershell
