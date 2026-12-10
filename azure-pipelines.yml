@@ -17,7 +17,30 @@ pool:
   vmImage: 'ubuntu-latest'
 
 jobs:
+  - job: Validate
+    strategy:
+      matrix:
+        Linux:
+          image: ubuntu-latest
+        Windows:
+          image: windows-latest
+    pool:
+      vmImage: $(image)
+    steps:
+      - pwsh: |
+          $ErrorActionPreference = 'Stop'
+          $dependencies = @{ Pester = '4.10.1'; PSScriptAnalyzer = '1.23.0'; InjectionHunter = '1.0.0' }
+          foreach ($name in $dependencies.Keys) {
+              Install-Module $name -RequiredVersion $dependencies[$name] -Scope CurrentUser -Repository PSGallery -Force -AllowClobber
+          }
+          Import-Module Pester -RequiredVersion 4.10.1
+          $result = Invoke-Pester -Script ./Tests -PassThru
+          if ($result.FailedCount -or !$result.PassedCount) { exit 1 }
+        displayName: Run module tests and analyzers
+
   - job: PowerShell_CICD
+    dependsOn: Validate
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
     workspace:
       clean: all
 

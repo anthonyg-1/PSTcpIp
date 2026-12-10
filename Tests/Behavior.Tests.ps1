@@ -10,7 +10,7 @@ Describe 'HTTP response header behavior' {
         }
         Mock Invoke-WebRequest {
             [PSCustomObject]@{
-                Headers = @{ Server = @('Microsoft-IIS/10.0'); 'X-Powered-By' = @('ASP.NET') }
+                Headers = @{ Server = @('Microsoft-IIS/10.0'); 'X-Powered-By' = @('ASP.NET'); StatusCode = 'custom'; HostName = 'from-response' }
                 StatusCode = 200
             }
         }
@@ -26,8 +26,8 @@ Describe 'HTTP response header behavior' {
         It 'does not add metadata or change output type for false switches' {
             $result = Get-HttpResponseHeader -Uri 'https://site.example/' -AsHashtable:$false -IncludeTargetInformation:$false -IncludeHttpStatusCode:$false
             ($result -is [PSCustomObject]) | Should -Be $true
-            $result.PSObject.Properties.Name | Should -Not -Contain 'HostName'
-            $result.PSObject.Properties.Name | Should -Not -Contain 'StatusCode'
+            $result.HostName | Should -Be 'from-response'
+            $result.StatusCode | Should -Be 'custom'
         }
 
         It 'returns requested metadata and a hashtable when switches are true' {

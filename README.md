@@ -175,7 +175,7 @@ Get-HttpResponseHeader -Uri 'http://192.0.2.10/' -Headers @{ Host = 'site.exampl
     Select-Object StatusCode, Server, 'X-Powered-By', 'X-AspNet-Version'
 ```
 
-For HTTPS, use the hostname URI so TLS SNI selects the intended site. A custom HTTP `Host` header alone does not change TLS SNI.
+For HTTPS, use the hostname in the URI to select the intended TLS site.
 
 ### Get IP address information
 ```powershell
