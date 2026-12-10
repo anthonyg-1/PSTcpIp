@@ -30,11 +30,16 @@ jobs:
       - pwsh: |
           $ErrorActionPreference = 'Stop'
           $dependencies = @{ Pester = '4.10.1'; PSScriptAnalyzer = '1.23.0'; InjectionHunter = '1.0.0' }
-          $moduleDir = New-Item -ItemType Directory -Path (Join-Path $env:Agent_TempDirectory 'test-modules') -Force
+          $moduleDir = New-Item -ItemType Directory -Path (Join-Path $env:AGENT_TEMPDIRECTORY 'test-modules') -Force
           $env:PSModulePath = $moduleDir.FullName + [IO.Path]::PathSeparator + $env:PSModulePath
           try {
               foreach ($name in $dependencies.Keys) {
-                  Save-Module $name -RequiredVersion $dependencies[$name] -Path $moduleDir.FullName -Repository PSGallery -Force
+                  $version = $dependencies[$name]
+                  if (Get-Module -ListAvailable $name | Where-Object Version -eq $version) { continue }
+                  $package = Join-Path $moduleDir.FullName "$name.zip"
+                  Invoke-WebRequest "https://www.powershellgallery.com/api/v2/package/$name/$version" -OutFile $package -MaximumRetryCount 3
+                  $destination = Join-Path $moduleDir.FullName "$name/$version"
+                  [IO.Compression.ZipFile]::ExtractToDirectory($package, $destination)
               }
               Import-Module Pester -RequiredVersion 4.10.1
               $result = Invoke-Pester -Script ./Tests -PassThru
