@@ -30,12 +30,23 @@ jobs:
       - pwsh: |
           $ErrorActionPreference = 'Stop'
           $dependencies = @{ Pester = '4.10.1'; PSScriptAnalyzer = '1.23.0'; InjectionHunter = '1.0.0' }
-          foreach ($name in $dependencies.Keys) {
-              Install-Module $name -RequiredVersion $dependencies[$name] -Scope CurrentUser -Repository PSGallery -Force -AllowClobber
+          $moduleDir = New-Item -ItemType Directory -Path (Join-Path $env:Agent_TempDirectory 'test-modules') -Force
+          $env:PSModulePath = $moduleDir.FullName + [IO.Path]::PathSeparator + $env:PSModulePath
+          try {
+              foreach ($name in $dependencies.Keys) {
+                  Save-Module $name -RequiredVersion $dependencies[$name] -Path $moduleDir.FullName -Repository PSGallery -Force
+              }
+              Import-Module Pester -RequiredVersion 4.10.1
+              $result = Invoke-Pester -Script ./Tests -PassThru
+              foreach ($failure in $result.TestResult | Where-Object Result -eq 'Failed') {
+                  Write-Host "##vso[task.logissue type=error]$($failure.Name): $($failure.FailureMessage -replace '[\r\n]+', ' ')"
+              }
+              if ($result.FailedCount -or !$result.PassedCount) { exit 1 }
           }
-          Import-Module Pester -RequiredVersion 4.10.1
-          $result = Invoke-Pester -Script ./Tests -PassThru
-          if ($result.FailedCount -or !$result.PassedCount) { exit 1 }
+          catch {
+              Write-Host "##vso[task.logissue type=error]$($_.Exception.Message)"
+              throw
+          }
         displayName: Run module tests and analyzers
 
   - job: PowerShell_CICD
