@@ -17,7 +17,46 @@ pool:
   vmImage: 'ubuntu-latest'
 
 jobs:
+  - job: Validate
+    strategy:
+      matrix:
+        Linux:
+          image: ubuntu-latest
+        Windows:
+          image: windows-latest
+    pool:
+      vmImage: $(image)
+    steps:
+      - pwsh: |
+          $ErrorActionPreference = 'Stop'
+          $dependencies = @{ Pester = '4.10.1'; PSScriptAnalyzer = '1.23.0'; InjectionHunter = '1.0.0' }
+          $moduleDir = New-Item -ItemType Directory -Path (Join-Path $env:AGENT_TEMPDIRECTORY 'test-modules') -Force
+          $env:PSModulePath = $moduleDir.FullName + [IO.Path]::PathSeparator + $env:PSModulePath
+          try {
+              foreach ($name in $dependencies.Keys) {
+                  $version = $dependencies[$name]
+                  if (Get-Module -ListAvailable $name | Where-Object Version -eq $version) { continue }
+                  $package = Join-Path $moduleDir.FullName "$name.zip"
+                  Invoke-WebRequest "https://www.powershellgallery.com/api/v2/package/$name/$version" -OutFile $package -MaximumRetryCount 3
+                  $destination = Join-Path $moduleDir.FullName "$name/$version"
+                  [IO.Compression.ZipFile]::ExtractToDirectory($package, $destination)
+              }
+              Import-Module Pester -RequiredVersion 4.10.1
+              $result = Invoke-Pester -Script ./Tests -PassThru
+              foreach ($failure in $result.TestResult | Where-Object Result -eq 'Failed') {
+                  Write-Host "##vso[task.logissue type=error]$($failure.Name): $($failure.FailureMessage -replace '[\r\n]+', ' ')"
+              }
+              if ($result.FailedCount -or !$result.PassedCount) { exit 1 }
+          }
+          catch {
+              Write-Host "##vso[task.logissue type=error]$($_.Exception.Message)"
+              throw
+          }
+        displayName: Run module tests and analyzers
+
   - job: PowerShell_CICD
+    dependsOn: Validate
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
     workspace:
       clean: all
 

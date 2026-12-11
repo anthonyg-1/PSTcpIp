@@ -165,98 +165,74 @@ namespace PSTcpIp
 
 Add-Type -TypeDefinition $tcpConnectionStatusClassDef -ReferencedAssemblies System.Net.Primitives -ErrorAction Stop
 Add-Type -TypeDefinition $tlsStatusDefinition -ErrorAction Stop
+$tlsHandshakeDefinition = @'
+using System;
+using System.Collections.Generic;
+using System.Net.Security;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading;
+
+namespace PSTcpIp
+{
+    public static class TlsHandshake
+    {
+        // The async callback runs on a .NET worker thread without a PowerShell runspace.
+        public static void Authenticate(SslStream stream, string host, SslProtocols protocols,
+            int timeoutMilliseconds, List<X509Certificate2> peerChain)
+        {
+            var options = new SslClientAuthenticationOptions {
+                TargetHost = host,
+                EnabledSslProtocols = protocols,
+                RemoteCertificateValidationCallback = (sender, cert, chain, errors) => {
+                    if (peerChain != null && chain != null)
+                        foreach (var element in chain.ChainElements)
+                            peerChain.Add(new X509Certificate2(element.Certificate));
+                    // This probe inspects untrusted certificates. Trust is evaluated separately.
+                    return true;
+                }
+            };
+
+            using (var deadline = new CancellationTokenSource(
+                timeoutMilliseconds == 0 ? Timeout.Infinite : timeoutMilliseconds))
+            {
+                try {
+                    stream.AuthenticateAsClientAsync(options, deadline.Token).GetAwaiter().GetResult();
+                }
+                catch (OperationCanceledException ex) when (deadline.IsCancellationRequested) {
+                    throw new TimeoutException("TLS handshake timed out.", ex);
+                }
+            }
+        }
+    }
+}
+'@
+Add-Type -TypeDefinition $tlsHandshakeDefinition -ErrorAction Stop
 
 #endregion
 
 
 #region Private Functions
 
-function Test-CertificateChainNoRevocation {
-    <#
-    .SYNOPSIS
-        Performs TLS certificate chain validation like X509Certificate2.Verify(), but skips CRL/OCSP checks.
-
-    .DESCRIPTION
-    This function builds and validates a certificate chain for a given X509Certificate2 object. It performs all standard checks (time validity, trust, key usage, etc.) except CRL/OCSP validation.
-
-    .PARAMETER Certificate
-        The X509Certificate2 object to validate.
-
-    .PARAMETER AdditionalStore
-        Optional collection of intermediate certificates to assist in chain building.
-
-    .EXAMPLE
-        $cert = Get-TlsCertificate -HostName websitehost.com
-        Test-CertificateChainNoRevocation -Certificate $cert -Verbose
-    .LINK
-        Get-TlsCertificate
-#>
-    [CmdletBinding()]
-    [OutputType([bool])]
+function Test-TlsCertificateTrust {
     param(
-        [Parameter(Mandatory, ValueFromPipeline)]
-        [X509Certificate2]$Certificate
+        [X509Certificate2[]]$CertificateChain,
+        [X509RevocationMode]$RevocationMode
     )
 
-    BEGIN {
-        function Convert-ChainStatus {
-            param([X509ChainStatus[]]$Status)
-            if (-not $Status -or $Status.Count -eq 0) { return @() }
-            return ($Status | ForEach-Object { $_.Status.ToString() })
+    $chain = [X509Chain]::new()
+    try {
+        $chain.ChainPolicy.RevocationMode = $RevocationMode
+        $chain.ChainPolicy.UrlRetrievalTimeout = [TimeSpan]::FromSeconds(5)
+        foreach ($cert in $CertificateChain | Select-Object -Skip 1) {
+            [void]$chain.ChainPolicy.ExtraStore.Add($cert)
         }
+        return $chain.Build($CertificateChain[0])
     }
-
-    PROCESS {
-        [bool]$chainVerifies = $false
-
-        $chain = [X509Chain]::new()
-
-        try {
-            # Skip CRL/OCSP checks, enforce all other checks:
-            $chain.ChainPolicy.RevocationMode = [X509RevocationMode]::NoCheck
-            $chain.ChainPolicy.RevocationFlag = [X509RevocationFlag]::ExcludeRoot
-            $chain.ChainPolicy.VerificationFlags = [X509VerificationFlags]::NoFlag
-            $chain.ChainPolicy.VerificationTime = [DateTime]::UtcNow
-
-            # Keep AIA downloads allowed, but cap time to avoid long hangs:
-            $chain.ChainPolicy.UrlRetrievalTimeout = [TimeSpan]::FromSeconds(5)
-
-            Write-Verbose "Building chain for: $($Certificate.Subject)"
-            Write-Verbose "  NotBefore: $($Certificate.NotBefore)  NotAfter: $($Certificate.NotAfter)"
-            $chainVerifies = $chain.Build($Certificate)
-
-            if (-not $chainVerifies) {
-                $overall = Convert-ChainStatus -Status $chain.ChainStatus
-                if ($overall.Count) {
-                    Write-Verbose ("Overall chain status: " + ($overall -join ', '))
-                }
-                else {
-                    Write-Verbose "Overall chain status: (none reported)"
-                }
-            }
-            else {
-                Write-Verbose "Certificate chain validated successfully (revocation ignored)."
-            }
-
-            # Per-element verbose details
-            foreach ($chainElement in $chain.ChainElements) {
-                $statuses = Convert-ChainStatus -Status $chainElement.ChainElementStatus
-                if ($statuses.Count -eq 0) {
-                    Write-Verbose ("(issuer: {1}) - OK" -f $chainElement.Certificate.Subject, $chainElement.Certificate.Issuer)
-                }
-                else {
-                    Write-Verbose ("(issuer: {1}) - {2}" -f $chainElement.Certificate.Subject, $chainElement.Certificate.Issuer, ($statuses -join ', '))
-                }
-            }
-
-            return $chainVerifies
-        }
-        finally {
-            $chain.Dispose()
-        }
+    finally {
+        $chain.Dispose()
     }
 }
-
 
 function Get-SourceIPAddress([string]$Destination = "8.8.8.8") {
     [string]$sourceAddress = ""
@@ -495,35 +471,11 @@ function Invoke-TlsCertificateHandshake {
                     throw [TimeoutException]::new("Connection timed out")
                 }
 
-                $script:PSTcpIp_TlsCertificate_CallbackChain = @()
-
-                $callback = {
-                    param($callbackSender, $certificate, $chain, $sslPolicyErrors)
-
-                    if ($null -ne $chain -and $null -ne $chain.ChainElements) {
-                        $script:PSTcpIp_TlsCertificate_CallbackChain = @(
-                            foreach ($element in $chain.ChainElements) {
-                                [X509Certificate2]::new($element.Certificate.RawData)
-                            }
-                        )
-                    }
-
-                    return $true
-                }
-
-                $sslStream = [SslStream]::new($tcpClient.GetStream(), $false, $callback)
-                $sslStream.ReadTimeout = $TimeoutMilliseconds
-                $sslStream.WriteTimeout = $TimeoutMilliseconds
-
-                if ($tlsProtocol.IsDefault) {
-                    $sslStream.AuthenticateAsClient($HostName)
-                }
-                else {
-                    $sslStream.AuthenticateAsClient($HostName, $null, $tlsProtocol.Protocol, $false)
-                }
-
+                $peerChain = [List[X509Certificate2]]::new()
+                $sslStream = [SslStream]::new($tcpClient.GetStream())
+                [PSTcpIp.TlsHandshake]::Authenticate($sslStream, $HostName, $tlsProtocol.Protocol, $TimeoutMilliseconds, $peerChain)
                 $sslCert = [X509Certificate2]::new($sslStream.RemoteCertificate)
-                $callbackChain = @($script:PSTcpIp_TlsCertificate_CallbackChain)
+                $callbackChain = $peerChain.ToArray()
                 $protocolDisplayName = $tlsProtocol.DisplayName
 
                 if ($tlsProtocol.IsDefault -and $sslStream.SslProtocol) {
@@ -544,8 +496,6 @@ function Invoke-TlsCertificateHandshake {
                 Write-Verbose ("Unable to establish TLS session with {0} over port {1} using {2}: {3}" -f $HostName, $Port, $tlsProtocol.DisplayName, $baseException.Message)
             }
             finally {
-                Remove-Variable -Name PSTcpIp_TlsCertificate_CallbackChain -Scope Script -ErrorAction SilentlyContinue
-
                 if ($null -ne $sslStream) {
                     try { $sslStream.Close() } catch {}
                     try { $sslStream.Dispose() } catch {}
@@ -608,18 +558,9 @@ function Test-TlsVersion {
 
                 $networkStream = $tcpClient.GetStream()
 
-                # Create SSL stream with certificate validation callback that accepts all certificates:
-                $certCallback = {
-                    param($sslSender, $certificate, $chain, $sslPolicyErrors)
-                    return $true
-                }
-                $sslStream = [System.Net.Security.SslStream]::new($networkStream, $false, $certCallback)
-
-                # Try to authenticate with the specific protocol:
-                $sslStream.AuthenticateAsClient($HostName, $null, $Protocol, $false)
-
-                # If we get here, the protocol is supported:
-                $protocolInfo.Supported = $true
+                $sslStream = [SslStream]::new($networkStream)
+                [PSTcpIp.TlsHandshake]::Authenticate($sslStream, $HostName, $Protocol, $ReadTimeout, $null)
+                $protocolInfo.Supported = $sslStream.SslProtocol -eq $Protocol
 
                 # Extract cipher information
                 if ($sslStream.NegotiatedCipherSuite) {
@@ -766,7 +707,7 @@ function Resolve-DNSHostName {
                 $ipAddress = $([System.Net.Dns]::GetHostEntry($DNSHostName)[0] | Select-Object -ExpandProperty AddressList | Select-Object -ExpandProperty IPAddressToString -First 1 )
             }
             catch {
-                $webExMessage = "Unable to resolve {0} to an IP address." -f $HostName
+                $webExMessage = "Unable to resolve {0} to an IP address." -f $DNSHostName
                 $WebException = [System.Net.WebException]::new($webExMessage)
                 throw $WebException
             }
@@ -826,7 +767,7 @@ function Test-IPAddress {
     [Alias('tip')]
     param
     (
-        [Parameter(Mandatory = $true, Position = 0)][Alias('is')][String]$InputString
+        [Parameter(Mandatory = $true, ValueFromPipeline = $true, Position = 0)][Alias('is')][String]$InputString
     )
     PROCESS {
         [bool]$isIpAddress = $false
@@ -1154,7 +1095,7 @@ function Test-TcpConnection {
                         return $connectionSucceeded
                     }
                     else {
-                        if (($PSBoundParameters.ContainsKey("ShowConnectedOnly"))) {
+                        if ($ShowConnectedOnly) {
                             return ($connectionStatusObject | Where-Object -Property Connected)
                         }
                         else {
@@ -1449,7 +1390,7 @@ function Get-HttpResponseHeader {
             $WebException = New-Object -TypeName WebException -ArgumentList $webExceptionMessage
         }
 
-        [bool]$isValidUri = Test-Uri -InputString $targetUri
+        [bool]$isValidUri = (Test-Uri -InputString $targetUri -UriKind Absolute) -and ($targetUri.Scheme -in @('http', 'https'))
 
         if (-not($isValidUri)) {
             $ArgumentException = [ArgumentException]::new("Invalid data passed to Uri parameter.")
@@ -1473,10 +1414,7 @@ function Get-HttpResponseHeader {
                     }
 
                     if ($PSBoundParameters.ContainsKey("Headers")) {
-                        if ($iwrParams.ContainsKey("Headers")) {
-                            $iwrParams.Remove("Headers")
-                            $iwrParams.Add("Headers", $Headers)
-                        }
+                        $iwrParams["Headers"] = $Headers
                     }
 
                     $httpResponse = Invoke-WebRequest @iwrParams
@@ -1493,33 +1431,22 @@ function Get-HttpResponseHeader {
                     [System.Collections.Hashtable]$responseHeaderTable = $responseHeaders
 
                     [string]$ipAddress = ""
-                    if ($PSBoundParameters.ContainsKey("IncludeTargetInformation")) {
+                    if ($IncludeTargetInformation) {
                         $ipAddress = $tcpConnectionTestResults | Select-Object -ExpandProperty IPAddress
 
                         $hostName = $targetUri.DnsSafeHost
                         $absoluteUri = $targetUri.AbsoluteUri
                         $port = $targetUri.Port
 
-                        if (-not($responseHeaderTable.ContainsKey("HostName"))) {
-                            $responseHeaderTable.Add("HostName", $hostName)
-                        }
-
-                        if (-not($responseHeaderTable.ContainsKey("IPAddress"))) {
-                            $responseHeaderTable.Add("IPAddress", $ipAddress)
-                        }
-
-                        if (-not($responseHeaderTable.ContainsKey("Port"))) {
-                            $responseHeaderTable.Add("Port", $port)
-                        }
-
-                        if (-not($responseHeaderTable.ContainsKey("Uri"))) {
-                            $responseHeaderTable.Add("Uri", $absoluteUri)
-                        }
+                        $responseHeaderTable['HostName'] = $hostName
+                        $responseHeaderTable['IPAddress'] = $ipAddress
+                        $responseHeaderTable['Port'] = $port
+                        $responseHeaderTable['Uri'] = $absoluteUri
                     }
 
-                    if ($PSBoundParameters.ContainsKey("IncludeHttpStatusCode")) {
+                    if ($IncludeHttpStatusCode) {
                         $httpStatusCode = $httpResponse.StatusCode
-                        $responseHeaderTable.Add("StatusCode", $httpStatusCode)
+                        $responseHeaderTable['StatusCode'] = $httpStatusCode
                     }
 
                     # Create sorted table:
@@ -1530,7 +1457,7 @@ function Get-HttpResponseHeader {
                     $sortedHeaders | ForEach-Object { $headersToReturn.Add($_.Key, $_.Value) }
 
                     # Return collection of headers with header name as key:
-                    if ($PSBoundParameters.ContainsKey("AsHashtable")) {
+                    if ($AsHashtable) {
                         [System.Collections.Hashtable]$headerCollection = $headersToReturn
                         return $headerCollection
                     }
@@ -1844,29 +1771,8 @@ function Get-TlsInformation {
 
         $certSubjectMatchesHostName = $sslCert.MatchesHostname($targetHost, $true, $true)
 
-        if ($PSBoundParameters.ContainsKey("EnableRevocationCheck")) {
-            $tlsInfo.CertificateIsTrusted = $sslCert.Verify()
-        }
-        else {
-            $chain = [X509Chain]::new()
-
-            try {
-                $chain.ChainPolicy.RevocationMode = [X509RevocationMode]::NoCheck
-                $chain.ChainPolicy.RevocationFlag = [X509RevocationFlag]::ExcludeRoot
-                $chain.ChainPolicy.VerificationFlags = [X509VerificationFlags]::NoFlag
-                $chain.ChainPolicy.VerificationTime = [DateTime]::UtcNow
-                $chain.ChainPolicy.UrlRetrievalTimeout = [TimeSpan]::FromSeconds(5)
-
-                foreach ($cert in @($fullCertChain | Select-Object -Skip 1)) {
-                    [void]$chain.ChainPolicy.ExtraStore.Add($cert)
-                }
-
-                $tlsInfo.CertificateIsTrusted = $chain.Build($sslCert)
-            }
-            finally {
-                $chain.Dispose()
-            }
-        }
+        $revocationMode = if ($EnableRevocationCheck) { [X509RevocationMode]::Online } else { [X509RevocationMode]::NoCheck }
+        $tlsInfo.CertificateIsTrusted = Test-TlsCertificateTrust -CertificateChain $fullCertChain -RevocationMode $revocationMode
 
         $tlsInfo.CertificateSubjectMatchesHostName = $certSubjectMatchesHostName
         $tlsInfo.IsWildcardCertificate = $wildcardFound
@@ -2306,7 +2212,7 @@ function Invoke-WebCrawl {
 
         # Determines if the website content will be returned in the output for all crawled sites:
         [bool]$addContentToOutput = $false
-        if ($PSBoundParameters.ContainsKey("IncludeContent")) {
+        if ($IncludeContent) {
             $addContentToOutput = $true
         }
 
@@ -2414,7 +2320,7 @@ function Invoke-WebCrawl {
                     ResponseHeaders            = $responseHeaders
                     Cookies                    = $cookies
                     UriType                    = $OriginalUriType
-                    ResponseTimeInMilliseconds = $executionTime.Milliseconds
+                    ResponseTimeInMilliseconds = $executionTime.TotalMilliseconds
                 }
 
                 if ($addContentToOutput) {
@@ -2510,7 +2416,7 @@ function Invoke-WebCrawl {
                 $gwlsParamsOuter.Add("Headers", $Headers)
             }
 
-            if ($PSBoundParameters.ContainsKey("IncludeContent")) {
+            if ($IncludeContent) {
                 $gwlsParamsOuter.Add("IncludeContent", $true)
             }
 
@@ -2618,10 +2524,10 @@ function Get-Whois {
                     $resultsTable.Add($key, $value)
                 }
                 else {
-                    $priorValues = @($resultsTable.$key)
+                    $priorValues = @($resultsTable[$key])
                     $currentValue = $value
                     $valueArray = $priorValues += $currentValue
-                    $resultsTable.$key = $valueArray
+                    $resultsTable[$key] = $valueArray
                 }
             }
 
