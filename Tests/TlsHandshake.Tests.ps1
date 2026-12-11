@@ -39,10 +39,18 @@ Describe 'TLS probes on loopback' {
             $listener = [System.Net.Sockets.TcpListener]::new([ipaddress]::Loopback, 0)
             $listener.Start()
             $port = $listener.LocalEndpoint.Port
-            $rsa = [System.Security.Cryptography.RSA]::Create(2048)
-            $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
-                'CN=localhost', $rsa, 'SHA256', [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
-            $cert = $request.CreateSelfSigned([datetimeoffset]::Now.AddDays(-1), [datetimeoffset]::Now.AddDays(1))
+            # Schannel needs a persisted server credential. Use a temporary user
+            # certificate on Windows and remove its private key during teardown.
+            $rsa = $null
+            if ($IsWindows) {
+                $cert = New-SelfSignedCertificate -DnsName localhost -CertStoreLocation Cert:\CurrentUser\My -KeyAlgorithm RSA
+            }
+            else {
+                $rsa = [System.Security.Cryptography.RSA]::Create(2048)
+                $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+                    'CN=localhost', $rsa, 'SHA256', [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+                $cert = $request.CreateSelfSigned([datetimeoffset]::Now.AddDays(-1), [datetimeoffset]::Now.AddDays(1))
+            }
             $server = Start-ThreadJob -ArgumentList $listener, $cert -ScriptBlock {
                 param($listener, $cert)
                 while ($true) {
@@ -64,8 +72,9 @@ Describe 'TLS probes on loopback' {
             finally {
                 $listener.Stop()
                 Remove-Job $server -Force
+                if ($IsWindows) { Remove-Item "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey }
                 $cert.Dispose()
-                $rsa.Dispose()
+                if ($rsa) { $rsa.Dispose() }
             }
         }
     }
