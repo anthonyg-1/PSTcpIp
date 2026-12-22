@@ -181,7 +181,7 @@
     },
     {
         "port": "465",
-        "description": "SMTP"
+        "description": "SMTPS"
     },
     {
         "port": "497",
@@ -313,11 +313,11 @@
     },
     {
         "port": "993",
-        "description": "IMAP4"
+        "description": "IMAPS"
     },
     {
         "port": "995",
-        "description": "POP3"
+        "description": "POP3S"
     },
     {
         "port": "1025",
