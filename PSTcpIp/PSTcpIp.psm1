@@ -1274,6 +1274,55 @@ function Get-TlsCertificate {
 }
 
 
+function ConvertTo-ResponseHeaderMap {
+    <#
+    .SYNOPSIS
+        Private helper that flattens an Invoke-WebRequest response's headers into a hashtable.
+    .DESCRIPTION
+        Takes an already-obtained Invoke-WebRequest response (or its .Headers collection directly) and
+        returns a System.Collections.Hashtable mapping each header name to its value. Header values are
+        returned as-is (an array stays an array), preserving the shape Get-HttpResponseHeader emits to callers.
+        Duplicate keys are ignored after the first occurrence.
+
+        This function is intentionally not exported.
+    .PARAMETER InputObject
+        The Invoke-WebRequest response object, or a header collection (any IDictionary such as the response's .Headers).
+    .OUTPUTS
+        System.Collections.Hashtable
+    #>
+    [CmdletBinding()]
+    [OutputType([System.Collections.Hashtable])]
+    Param
+    (
+        [Parameter(Mandatory = $true, Position = 0)][AllowNull()]$InputObject
+    )
+
+    $headers = $null
+    if ($null -ne $InputObject) {
+        if ($InputObject -is [System.Collections.IDictionary]) {
+            $headers = $InputObject
+        }
+        elseif ($null -ne $InputObject.Headers) {
+            $headers = $InputObject.Headers
+        }
+        else {
+            $headers = $InputObject
+        }
+    }
+
+    [System.Collections.Hashtable]$headerMap = @{}
+    if ($null -ne $headers) {
+        foreach ($kvp in $headers.GetEnumerator()) {
+            if (-not($headerMap.ContainsKey($kvp.Key))) {
+                $headerMap.Add($kvp.Key, $kvp.Value)
+            }
+        }
+    }
+
+    return $headerMap
+}
+
+
 function Get-HttpResponseHeader {
     <#
     .SYNOPSIS
@@ -1296,6 +1345,8 @@ function Get-HttpResponseHeader {
          Instructs the function to also return the HTTP status code.
     .PARAMETER Headers
         Specifies the HTTP request headers as a hash table.
+    .PARAMETER MaximumRedirection
+        Specifies how many times the request will follow redirects. The default value is 0, so by default the first-hop response headers are reported without following any redirect. Increase this to capture headers that only appear on a later hop (for example, a site whose root redirects before reaching the application).
     .EXAMPLE
         Get-HttpResponseHeader -Uri "https://example.com"
 
@@ -1361,7 +1412,9 @@ function Get-HttpResponseHeader {
 
         [Parameter(Mandatory = $false, Position = 6)][Alias('RequestHeaders', 'rh')][System.Collections.Hashtable]$Headers,
 
-        [Parameter(Mandatory = $false, Position = 7)][Alias('isc')][Switch]$IncludeHttpStatusCode
+        [Parameter(Mandatory = $false, Position = 7)][Alias('isc')][Switch]$IncludeHttpStatusCode,
+
+        [Parameter(Mandatory = $false, Position = 8)][Alias('mr')][Int]$MaximumRedirection = 0
     )
     PROCESS {
         [Uri]$targetUri = $Uri
@@ -1408,7 +1461,7 @@ function Get-HttpResponseHeader {
                         AllowInsecureRedirect    = $true
                         ConnectionTimeoutSeconds = 60
                         ErrorAction              = "SilentlyContinue"
-                        MaximumRedirection       = 0
+                        MaximumRedirection       = $MaximumRedirection
                         SkipCertificateCheck     = $true
                         SkipHttpErrorCheck       = $true
                     }
@@ -1419,16 +1472,14 @@ function Get-HttpResponseHeader {
 
                     $httpResponse = Invoke-WebRequest @iwrParams
 
-                    $responseHeaders = $null
+                    [System.Collections.Hashtable]$responseHeaderTable = @{}
                     [int]$httpStatusCode = 0
                     if ($null -eq $httpResponse) {
                         Write-Error -Exception $WebException -Category ResourceUnavailable -ErrorAction $ErrorActionPreference
                     }
                     else {
-                        $responseHeaders = $httpResponse | Select-Object -ExpandProperty Headers -ErrorAction $ErrorActionPreference
+                        $responseHeaderTable = ConvertTo-ResponseHeaderMap -InputObject $httpResponse
                     }
-
-                    [System.Collections.Hashtable]$responseHeaderTable = $responseHeaders
 
                     [string]$ipAddress = ""
                     if ($IncludeTargetInformation) {
@@ -2284,9 +2335,11 @@ function Invoke-WebCrawl {
                     $cookies = $websession.Cookies.GetCookies($Uri)
 
                     # In order to produce a PSCustomObject that contains only the string values of the key/value pairs contained within the headers property
-                    # from Invoke-WebRquest, we have to build a new hash table that will contain the string values only of the header names and header values:
+                    # from Invoke-WebRquest, we have to build a new hash table that will contain the string values only of the header names and header values.
+                    # The .Headers collection is flattened by the shared ConvertTo-ResponseHeaderMap helper; the crawler then joins any multi-value header into a single string:
+                    $rawResponseHeaderMap = ConvertTo-ResponseHeaderMap -InputObject $response
                     $stringResponseHeaderHashtable = @{}
-                    foreach ($kvp in $response.Headers.GetEnumerator()) {
+                    foreach ($kvp in $rawResponseHeaderMap.GetEnumerator()) {
                         $stringKey = $($kvp.Key)
                         $stringValue = $($kvp.Value) -join ", "
 
